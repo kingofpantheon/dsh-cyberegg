@@ -1,0 +1,4 @@
+- insert:
+    - id: egg-router
+      name: dsh-egg-router
+      config: {}
