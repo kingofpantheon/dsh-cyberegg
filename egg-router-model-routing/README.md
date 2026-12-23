@@ -1,78 +1,148 @@
-# egg-router-model-routing — dsh-egg-router v0.8.0 参考实现
+# dsh-egg-router (v0.8.4)
 
-这是本机自研 DSH 路由插件 **dsh-egg-router v0.8.0** 的源码，放在 fork 里是给 `dsh-cyberegg` 作者参考
-「按模型聚合目录 + 分层降级（积分 → 订阅 → 官方 Key）」的实现方式。它不是对 `dsh-cyberegg` 的补丁，
-也不依赖 `dsh-cyberegg`；可以当作独立 DSH 插件使用（`package.json` + `cordis.patch.yml`）。
+Host-only DeepSeek Harness plugin: a model-centric "cyber egg" router.
+It registers a synthetic provider **自动路由赛博鸡蛋** (`egg-router`) whose
+model catalog merges every connected provider's models, spends free-credit
+("cyber egg") providers first, then subscription allowances (OpenCode Go),
+and only then the official DeepSeek key.
 
-## 它做什么
+> v0.7.0 removed the old `llm/stream` waterfall interception. Requests for
+> providers picked directly in the model picker (`deepseek-official`,
+> `dsh-opencode-go`, …) are never hijacked. Only requests that select the
+> `egg-router` provider are routed here.
 
-- 在 DSH 的模型选择器里注册一个合成供应商 `egg-router`（显示名 **自动路由赛博鸡蛋**）。
-- `RouterAdapter.listModels` 实时调用所有参与 provider 的 `ctx.llm.listModels(pid)`，把这些模型归并成
-  一张**模型总表**：每个模型一项，id 为 `route:<归一化 key>`，`description` 写明
-  「积分：… → 订阅：… → 官方 Key：…」。
-- `RouterAdapter.stream` 收到 `route:<key>` 后，按该模型的成员顺序产生候选计划
-  `[{ provider, model }]`（每个 provider 用**自己的模型 id**），交给
-  `runChain(ctx, options, next, plan)` 依次尝试；冷却 / 安全余量 / 会话 pin / 中途失败重试沿用原逻辑。
-- 选其他供应商（不用 `egg-router`）的模型不经过本插件。
+## Model catalog (v0.8.0+)
 
-## 分层（默认，可在 cordis config 覆盖）
+- `listModels('egg-router')` asks every registered provider for its model
+  list, then merges same-model entries across providers:
+  - `normModelKey()` — lowercase, keep letters (incl. CJK) and digits, drop
+    punctuation/spaces, drop parenthesised notes.
+  - `stripSnapshot()` — drop a trailing 4-digit snapshot tag (`…1214`, `…1017`).
+  - `modelAliases()` — union of the normalised `name` and `id`.
+  - union-find over aliases → one picker entry per model, id
+    `route:<normalized key>`.
+- Display name: a single-member group keeps the provider's own name; a
+  multi-member group shows `<model> · 自动降级（多路）` (the first member's
+  price-multiplier suffix such as `· x0.11` is stripped).
+- Description is the layered summary, e.g.
+  `积分：WorkBuddy / CodeArts / Trae → 订阅：OpenCode Go → 官方 Key：deepseek-official`.
+- Selecting a `route:*` model dispatches through `runChain(..., plan)`:
+  1. **credit** — every provider in `settings.credit` order that offers the
+     model (default `workbuddy, codearts, trae, trae-global,
+     @loomy/dsh-loomy/loomy, minimaxcode`);
+  2. **subscription** — providers in `settings.subscription` that offer it
+     (default `dsh-opencode-go`);
+  3. **official** — providers in `settings.official` that offer it
+     (default `deepseek-official`).
+  Each candidate keeps that provider's own model id for the model.
+  `relay` providers are reserved and currently not routed.
+- Legacy ids still work: `auto` walks `settings.chain` then the official key;
+  `<provider>:<model>` goes straight to that upstream.
+- Every catalog build is logged (`router-catalog-built providers=… entries=…
+  groups=…`) and dumped to `~/.dsh/egg-router/models-dump.json` for review.
+- Example dispatch (`router-model-dispatch`, 2026-12-22 08:24 CST):
+  `route:deepseekv41flashx011` → `workbuddy/deepseek-v4.1-flash`,
+  `codearts/deepseek-v4.1-flash-1017`, `trae/deepseek-v4.1-flash`,
+  `trae/deepseek-v4.1-flash-1214`,
+  `@loomy/dsh-loomy/loomy/deepseek-v4.1-flash-1214`,
+  `minimaxcode/DeepSeek-Flash`, `dsh-opencode-go/deepseek-v4.1-flash`,
+  `deepseek-official/deepseek-flash`.
 
-| 层 | 默认 providers |
-|---|---|
-| 积分（赛博鸡蛋，`credit`） | `workbuddy`, `codearts`, `trae`, `trae-global`, `@loomy/dsh-loomy/loomy`, `minimaxcode` |
-| 订阅（`subscription`） | `dsh-opencode-go` |
-| 官方 Key（`official`） | `deepseek-official` |
+## Turn safety
 
-- 不在以上配置列表里的 provider 不会进入聚合。
-- **中转站层（relay）未启用**：中转站同名不同型太多，这版先不做。
-- config 示例：
+- **Sticky sessions** — once a session is served by a credit provider, later
+  steps try that provider first (12 h TTL) for prompt-cache reuse; the pin
+  moves only after a real failure. Legacy `auto` keeps the daily-first rule
+  for providers whose grant resets daily.
+- **Failover before output** — a provider that fails before its first visible
+  text/thinking/tool-call chunk is cooled and the next candidate in the plan
+  is tried for the same request.
+- **Resume after mid-stream failure** — answers DSH's `agent/request-error`
+  waterfall with `{kind:'retry'}`; the agent loop re-runs the same step and
+  the failed provider is cooling now. Capped by `maxResumes` (default 3) per
+  step; after that the original error propagates unchanged.
+- **Request-scoped failures never cool and never switch provider** —
+  `IMAGE_OFFLOAD_REQUIRED`, `CONTEXT_WINDOW_EXCEEDED`, `INVALID_REQUEST`,
+  `MODEL_UNSUPPORTED`, `CONTENT_REFUSED`.
+  `IMAGE_OFFLOAD_REQUIRED` is returned to DSH with its `offloadImages` field
+  intact so DSH's `compaction-image-offload` can unload the oldest N images
+  and re-run the step (v0.8.4). Do not swallow it as a provider failure.
+- **Cooldowns** — persisted in `~/.dsh/egg-router/state.json` and re-read when
+  its mtime changes (hand edits work). QUOTA / AUTH failures cool until the
+  next local midnight; RATE_LIMIT / SERVER / TIMEOUT / TRANSPORT /
+  STREAM_CLOSED cool for 10 minutes.
+- **Budget guard** (default on, v0.3.1) — each credit provider keeps a
+  cushion of its check-in grant: `guard.floorDays` (default 3) × daily grant
+  (workbuddy 100 → 300, codearts 50 → 150, trae 50 → 150); fixed floors:
+  MiniMax Code 1000, OpenCode Go 1 (percent meters), Loomy 5000 (permanent
+  pool, strict). A provider whose known balance is at/below its floor is
+  skipped (`skip-guard`); after a stream ends the balance is re-read and
+  `guard-below-floor` is logged when it dropped under the floor. Unknown
+  balance never blocks (fail-open). Balance sources include the WorkBuddy CLI
+  status, MiniMax membership info, OpenCode Go `/usage`, the Loomy ledger and
+  the dsh-cyberegg store snapshot for codearts/trae.
+- When every candidate is cooling, unavailable, under its floor or fails,
+  the request falls back to the official DeepSeek key (for legacy `auto` and
+  for route plans that contain it).
+- Decisions are traced in `~/.dsh/egg-router/route.log` (`routed`,
+  `router-model-dispatch`, `router-catalog-built`, `session-pinned`,
+  `resume-granted`, `fallback-official`, …).
+
+## Adapter notes (v0.8.2 → v0.8.4)
+
+- `registerAdapter` calls the adapter duck-typed: implement `providerInfo`,
+  `providerRetryPolicy`, `imageRequestPricing`, `imageRequestTarget`,
+  `listModels`, `resolveModel`, `prepareCall`, `stream`.
+- `resolveModel()` **must** return `context: { contextWindow }` for a route
+  model, otherwise switching a long session to it fails with
+  `MODEL_SWITCH_COMPACTION_FAILED … configure contextWindow on that adapter`.
+- The declared window is taken from the **highest-priority member** (the one
+  tried first), not the minimum across members: measured member windows for
+  V4.1 Flash were WorkBuddy 1,000,000, CodeArts 1,048,576, Trae 350,000,
+  Loomy 1,000,000, MiniMax Code 1,000,000, OpenCode Go 1,000,000, official
+  1,048,576. Taking 350,000 (and a 256,000 default output cap) collapsed the
+  switch threshold; declaring the first member's 1,000,000 gives DSH its
+  800,000 threshold and a 492k-token session switches without compaction.
+  `resolveModel()` deliberately does **not** declare `defaultMaxTokens`.
+- `inject` must include `['commands', 'llm']`; wrap optional command
+  registration in try/catch so a failure cannot take down the adapter.
+
+## Configuration (optional Cordis row config)
 
 ```yaml
 - id: egg-router
   name: dsh-egg-router
   config:
-    credit: [workbuddy, codearts, trae, trae-global, '@loomy/dsh-loomy/loomy', minimaxcode]
+    chain: [workbuddy, codearts, trae, dsh-opencode-go]  # legacy auto chain (Loomy removed in 0.6.2)
+    credit: [workbuddy, codearts, trae, trae-global, "@loomy/dsh-loomy/loomy", minimaxcode]
     subscription: [dsh-opencode-go]
     official: [deepseek-official]
+    relay: []                            # reserved, not routed yet
+    sticky: true                         # per-session pinning
+    maxResumes: 3                        # resumes per failed step
+    guard:                               # omit -> enabled with defaults; guard: false disables
+      enabled: true
+      floorDays: 3                       # cushion = daily grant × floorDays (300 / 150 / 150)
+      dailyFloor: {}                     # optional per-provider override, e.g. {codearts: 50}
+      ttlMs: 30000
 ```
 
-## 聚合算法（`index.js`）
+## Manual control
 
-1. `normModelKey(value)`：小写 → 去括号内容 → 只保留字母/数字（含中文）→ 去掉空格、连字符、点号等。
-   例 `DeepSeek-V4.1-Flash-1017` → `deepseekv41flash1017`。
-2. `stripSnapshot(key)`：去掉尾部 4 位 snapshot 号（`1214`、`1017` 等）。
-   `deepseekv41flash1214` → `deepseekv41flash`。
-3. `modelAliases(model)`：对 `name` 和 `id` 各算一个归一化 key，再各算一个去 snapshot 的 key，得到 1–4 个别名。
-4. `RouterAdapter.buildCatalog()`：
-   - 对参与 provider 调 `ctx.llm.listModels(pid)`；
-   - 每条模型按别名建**并查集**：共享任一别名的条目合并成一组（同一模型的多家提供者进同一组）；
-   - 组内按 provider 排名排序（credit 配置顺序 → subscription → official）；
-   - 组名取组内排名最靠前的 provider 的模型显示名；组 id = `route:` + 第一个别名；
-   - 原始清单落到 `$DSH_HOME/egg-router/models-dump.json` 方便核对；
-   - 每次构建/路由写 `router-catalog-built` / `router-model-dispatch` 到 `$DSH_HOME/egg-router/route.log`。
-5. 聚合后 `DeepSeek V4.1 Flash` 的例子（一组）：
+- `/router status` — print the legacy chain and the offered catalog.
+- Clear every cooldown / pin: write `{"cooldowns":{},"pins":{}}` to
+  `~/.dsh/egg-router/state.json` (picked up on the next request).
+- Force a provider to be skipped until a time: add
+  `"workbuddy": {"until": <epoch ms>, "code": "MANUAL", "message": "..."}`
+  under `cooldowns`.
 
-```
-积分：WorkBuddy  deepseek-v4.1-flash
-       CodeArts   deepseek-v4.1-flash-1017
-       Trae       deepseek-v4.1-flash（及 deepseek-v4.1-flash-1214）
-       Loomy      deepseek-v4.1-flash-1214
-       MiniMax Code DeepSeek-Flash-1214
-订阅：OpenCode Go deepseek-v4.1-flash
-官方：deepseek-official deepseek-flash
-```
+## Known limits
 
-## 已知限制
-
-- 同名不同型（不同规格 / 计费）靠字符串归一化**未必总是对**；建议把聚合结果做成可查看、可编辑的映射。
-- 传给上层的模型元数据（`context`、推理等级）没有合并——`resolveModel` 只返回 group 名、描述与
-  `inputModalities`（各成员并集）。若要显示推理等级需另作处理。
-- 同一 provider 可能给同一模型多条 id（如 Trae 的 `deepseek-v4.1-flash` 与 `-1214`），组里都保留、按顺序尝试。
-- `runChain` 里原有的安全余量默认值（workbuddy 300 / codearts 150 / trae 150 / Loomy 5000 等）来自本机原配置，
-  移植时请按自己的数值改。
-
-## 怎么用（DSH）
-
-把 `egg-router-model-routing` 当作 `dsh-egg-router` 插件装进 DSH profile（依赖里 `link:` 本目录，
-`cordis.patch.yml` 里 insert `- id: egg-router` / `name: dsh-egg-router`），重启 DSH 后模型选择器里会出现
-「自动路由赛博鸡蛋」分组，选任意模型即按上面的层级走。
+- Resume re-runs the step; it does not patch the partial assistant message.
+  Tool calls already executed in earlier steps are not re-executed.
+- A resume is granted only for provider-side failures of a routed candidate.
+  Content refusals and request-shape errors propagate unchanged.
+- Merge is string-based (normalised names/ids); same-name different-spec
+  models can be merged by mistake — inspect `models-dump.json` when in doubt.
+- A model id must exist in the candidate provider's catalog; otherwise that
+  candidate is skipped.

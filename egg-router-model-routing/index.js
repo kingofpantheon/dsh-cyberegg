@@ -1,40 +1,53 @@
 /**
- * dsh-egg-router
+ * dsh-egg-router (v0.8.4)
  *
- * Host-only LLM router for DeepSeek V4.1 Flash on DSH.
+ * Host-only, model-centric router for DeepSeek Harness.
  *
- * Request path: DSH asks for the official DeepSeek V4.1 Flash (`deepseek-official`,
- * a `*flash*` model, no auxiliary `purpose`). This plugin answers the `llm/stream`
- * waterfall by trying the free-credit ("cyber egg") providers first:
+ * Model-picker integration (v0.7.0+): registers a synthetic provider
+ * `egg-router` (display name 自动路由赛博鸡蛋) through the LlmAdapter surface.
+ * The old `llm/stream` interception of deepseek-official was removed: a
+ * provider the user picks directly is never hijacked.
  *
- *     workbuddy  ->  codearts  ->  trae  ->  deepseek-official (original next())
+ * Two request shapes:
+ *  - `route:<normalized key>` (default listing, v0.8.0+): every provider's
+ *    model list is merged into one entry per model; selecting it builds a
+ *    plan across credit providers (settings.credit order) -> subscription
+ *    (settings.subscription) -> official (settings.official), each candidate
+ *    using that provider's own model id.
+ *  - `auto` / `<provider>:<model>` (legacy): chain order (default
+ *    workbuddy -> codearts -> trae -> dsh-opencode-go) then deepseek-official.
  *
  * Turn safety:
- *  1. Sticky sessions: once a session is served by a free provider, later steps of
- *     the same session prefer that provider again (better prompt-cache reuse and
- *     no vendor hopping mid-conversation). The pin moves only when that provider
- *     actually fails.
- *  2. Failover before any output: errors that happen before the first visible
- *     text/thinking/tool-call chunk are retried transparently on the next provider.
- *  3. Resume after mid-stream failure: if a free provider dies after it already
- *     produced output, the step is marked resumable and an `agent/request-error`
- *     listener returns `{kind:'retry'}`; DSH's agent loop then re-runs that step
- *     with the same conversation state, and the router now picks the next provider
- *     (the failed one is cooling). Up to `maxResumes` resumes per step; when they
- *     run out the original error propagates unchanged.
- *  4. Failures caused by the request itself (too many images, too long context,
- *     bad request, content refusal) never trigger a cooldown, never trigger a
- *     resume on another provider, and are surfaced as-is.
+ *  1. Sticky sessions (12 h TTL) keep later steps on the same provider for
+ *     prompt-cache reuse; the pin moves only after an actual failure.
+ *  2. Failover before any visible output cools the provider and tries the
+ *     next candidate in the plan.
+ *  3. Resume after mid-stream failure answers `agent/request-error` with
+ *     `{kind:'retry'}`; up to `maxResumes` per step.
+ *  4. Request-scoped failures (IMAGE_OFFLOAD_REQUIRED, CONTEXT_WINDOW_EXCEEDED,
+ *     INVALID_REQUEST, MODEL_UNSUPPORTED, CONTENT_REFUSED) never cool, never
+ *     resume on another provider, and are returned to DSH unchanged.
+ *     IMAGE_OFFLOAD_REQUIRED keeps its `offloadImages` field so DSH's
+ *     compaction-image-offload can unload the oldest N images and re-run.
+ *
+ * Adapter notes (v0.8.2+): resolveModel() declares context.contextWindow from
+ * the highest-priority member (do not take the minimum; do not declare
+ * defaultMaxTokens). See README.
  *
  * Cooldowns (persisted in `~/.dsh/egg-router/state.json`):
- *  - QUOTA / AUTH style failures: until next local midnight (daily reset).
+ *  - QUOTA / AUTH style failures: until the next local midnight.
  *  - RATE_LIMIT / SERVER / TIMEOUT / TRANSPORT / STREAM_CLOSED: 10 minutes.
- *  - The state file is re-read when its mtime changes, so it can be edited by hand.
+ *  - state.json is re-read when its mtime changes, so it can be edited by hand.
  *
- * Config (optional, from the Cordis row):
- *   chain       string[]  provider order          (default ['workbuddy','codearts','trae'])
- *   sticky      boolean   per-session pinning     (default true)
- *   maxResumes  number    resumes per failed step (default 3)
+ * Config (optional, Cordis row config):
+ *   chain         string[]  legacy auto-chain order (default workbuddy -> codearts -> trae -> dsh-opencode-go)
+ *   sticky        boolean   per-session pinning (default true)
+ *   maxResumes    number    resumes per failed step (default 3)
+ *   guard         object    budget guard {floorDays, dailyFloor, ttlMs} or false to disable
+ *   credit        string[]  credit-tier provider order for route:* plans
+ *   subscription  string[]  subscription-tier providers (default ['dsh-opencode-go'])
+ *   official      string[]  official providers (default ['deepseek-official'])
+ *   relay         string[]  reserved; currently not included in routing
  */
 import { execFile } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
@@ -44,7 +57,7 @@ import { join } from 'node:path'
 export const name = 'egg-router'
 export const inject = ['commands', 'llm']
 
-const VERSION = '0.8.0'
+const VERSION = '0.8.4'
 const OFFICIAL_PROVIDER = 'deepseek-official'
 // The synthetic provider the model picker shows for auto routing. It is not a
 // real upstream: requests carrying this provider are resolved by the router.
@@ -302,7 +315,16 @@ function finishFailure(chunk) {
   if (!chunk || chunk.type !== 'finish') return null
   const reason = chunk.reason
   if (!reason) return null
-  if (reason.kind === 'error') return { aborted: false, ...infoOf(reason.failure || reason) }
+  if (reason.kind === 'error') {
+    const raw = reason.failure || reason
+    const info = infoOf(raw)
+    const offloadImages = raw && raw.offloadImages
+    return {
+      aborted: false,
+      ...info,
+      ...(Number.isSafeInteger(offloadImages) && offloadImages > 0 ? { offloadImages } : {}),
+    }
+  }
   if (reason.kind === 'aborted') return { aborted: true, code: 'ABORTED', message: 'aborted' }
   return null
 }
@@ -740,6 +762,17 @@ async function* runChain(ctx, options, next, plan) {
             yield chunk
             return
           }
+          if (f.code === 'IMAGE_OFFLOAD_REQUIRED' && f.offloadImages !== undefined) {
+            // Request-scoped and recoverable: DSH's compaction-image-offload
+            // marks the oldest images offloaded when it sees this failure with
+            // `offloadImages`, then retries the same step. Swallowing it here
+            // turned an image-budget condition into a dead route. Hand the
+            // native finish chunk back untouched.
+            try { if (iterator.return) await iterator.return() } catch { /* ignore */ }
+            log('image-offload-required', { provider, model, count: f.offloadImages, message: f.message })
+            yield chunk
+            return
+          }
           failure = f
           break
         }
@@ -750,6 +783,13 @@ async function* runChain(ctx, options, next, plan) {
         }
       }
     } catch (error) {
+      const info = infoOf(error)
+      const rawOffload = error && (error.offloadImages ?? (error.failure && error.failure.offloadImages))
+      if (info.code === 'IMAGE_OFFLOAD_REQUIRED' && Number.isSafeInteger(rawOffload) && rawOffload > 0) {
+        try { if (iterator.return) await iterator.return() } catch { /* ignore */ }
+        log('image-offload-required', { provider, model, count: rawOffload, message: info.message })
+        throw error
+      }
       failure = infoOf(error)
     }
     if (failure) {
@@ -906,6 +946,28 @@ function modelAliases(model) {
   return [...out]
 }
 
+/** Price-multiplier suffix a provider appends to its own model name, e.g. " · x0.11". */
+const MULTIPLIER_SUFFIX_RE = /\s*[·•]\s*x\s*\d+(?:\.\d+)?\s*$/i
+
+/** Strip the first member's price-multiplier tag from a model display name. */
+function stripMultiplier(name) {
+  return String(name || '').replace(MULTIPLIER_SUFFIX_RE, '').trim()
+}
+
+/**
+ * Picker label for a route group. A merged group is served by several
+ * providers at different prices, so inheriting the first member's name
+ * ("DeepSeek-V4.1-Flash · x0.11") misstates both the model and the price.
+ * Multi-member groups get a clean model name plus an explicit auto-failover
+ * tag; single-member groups keep the provider's own name as-is.
+ */
+function groupDisplayName(firstName, memberCount) {
+  const raw = String(firstName || '').trim()
+  if (memberCount <= 1) return raw
+  const base = stripMultiplier(raw).replace(/-/g, ' ').replace(/\s+/g, ' ').trim()
+  return (base || raw) + ' · 自动降级（多路）'
+}
+
 const UPSTREAM_LABEL = {
   workbuddy: 'WorkBuddy',
   codearts: 'CodeArts',
@@ -922,6 +984,7 @@ class RouterAdapter {
   constructor(ctx) {
     this.ctx = ctx
     this.catalog = { groups: [], byId: new Map(), at: 0 }
+    this.contextCache = new WeakMap()
   }
 
   providerInfo(provider) {
@@ -1023,7 +1086,7 @@ class RouterAdapter {
       for (const m of members) for (const x of (m.modalities || ['text'])) mods.add(x)
       if (!mods.has('text')) mods.add('text')
       groups.push({
-        id, key, name: first.name, description: desc, modalities: [...mods],
+        id, key, name: groupDisplayName(first.name, members.length), description: desc, modalities: [...mods],
         members: members.map((m) => ({ provider: m.pid, modelId: m.modelId, tier: tierOf(m.pid) })),
       })
     }
@@ -1047,7 +1110,45 @@ class RouterAdapter {
     return out
   }
 
-  async resolveModel(provider, model) {
+  /**
+   * Declared capacity for a merged route. DSH prices model-switch compaction
+   * and context pressure from resolveModel().context.contextWindow; without it
+   * a long session fails to switch with MODEL_SWITCH_COMPACTION_FAILED
+   * ("no context capacity ... configure contextWindow on that adapter model").
+   * Use the highest-priority member's declared window: that is the provider
+   * runChain tries first, and the one whose name the group carries. Taking the
+   * minimum across members is wrong here: Trae declares 350k for V4.1 Flash,
+   * which collapsed the route to 350k, and subtracting another member's 256k
+   * default output cap pushed DSH's switch-compaction threshold down to ~28k
+   * tokens on a 493k session. defaultMaxTokens is deliberately not declared:
+   * native adapters apply their own output caps, and a declared default only
+   * shrinks the compaction budget.
+   */
+  async groupContext(g, signal) {
+    if (this.contextCache.has(g)) return this.contextCache.get(g)
+    let contextWindow
+    const windows = {}
+    for (const m of g.members || []) {
+      try {
+        const info = await this.ctx.llm.resolveModelInfo(m.provider, m.modelId, signal)
+        const cw = info && info.context && info.context.contextWindow
+        if (Number.isInteger(cw) && cw > 0) {
+          windows[m.provider + '/' + m.modelId] = cw
+          contextWindow = cw
+          break
+        }
+      } catch (error) {
+        log('router-context-skip', { model: g.id, member: m.provider + '/' + m.modelId, message: String((error && error.message) || error).slice(0, 160) })
+      }
+    }
+    const meta = {}
+    if (contextWindow !== undefined) meta.context = { contextWindow }
+    log('router-context', { model: g.id, ...meta, windows })
+    this.contextCache.set(g, meta)
+    return meta
+  }
+
+  async resolveModel(provider, model, signal) {
     log('router-resolve-enter', { provider, model })
     try {
       let g = this.catalog.byId.get(model)
@@ -1056,7 +1157,8 @@ class RouterAdapter {
         g = this.catalog.byId.get(model)
       }
       if (g) {
-        return { provider, id: model, name: g.name, description: g.description, inputModalities: [...g.modalities] }
+        const capacity = await this.groupContext(g, signal)
+        return { provider, id: model, name: g.name, description: g.description, inputModalities: [...g.modalities], ...capacity }
       }
       return { provider, id: model, name: model || '自动路由', inputModalities: ['text', 'image'] }
     } catch (error) {

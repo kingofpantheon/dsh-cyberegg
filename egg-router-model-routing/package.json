@@ -1,8 +1,8 @@
 {
   "name": "dsh-egg-router",
-  "version": "0.8.0",
+  "version": "0.8.4",
   "private": true,
-  "description": "Model-level egg routing: aggregates every credit provider's model catalog into one model list and falls back 积分 → 订阅 → 官方 Key (DSH plugin).",
+  "description": "Routes DeepSeek V4.1 Flash requests through free credits from egg providers first and falls back to the official DeepSeek key when they are exhausted or unavailable.",
   "type": "module",
   "main": "index.js",
   "exports": {
